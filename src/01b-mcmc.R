@@ -125,6 +125,9 @@ source("src/01c-calibration.R", local = TRUE)
 #'   (the columns are appended to X as one block per covariate).
 #' @param Z_spat Numeric matrix of DR spatial basis functions (n x s); NULL if
 #'   no spatial term.
+#' @param X_GMRF Design matrix for discrete regional effects (n x s), built as
+#'   membership matrix %*% transformed graph basis, with identity coefficient
+#'   penalty K_GMRF. Use NULL if absent; supply only one of X_GMRF and Z_spat.
 #' @param id Group index vector of length n mapping each observation to a
 #'   random-intercept group.
 #' @param y Numeric response vector of length n.
@@ -161,6 +164,9 @@ source("src/01c-calibration.R", local = TRUE)
 #' @param theta_GMRF Optional SDP scale for the variance of GMRF (if present), 
 #'    as returned in the `root` component of sdPrior::get_theta();
 #'    only used when `X_GMRF` is non-null.
+#' @param K_GMRF Penalty matrix for the transformed spatial coefficients (s x s).
+#'   Supply diag(ncol(X_GMRF)), not the original graph penalty; use NULL when
+#'   X_GMRF is absent.
 #' @param debug Logical, reserved for extra diagnostics (currently unused).
 #' @param verbose Integer verbosity level: 0 quiet, 1 progress by 10% steps,
 #'   2 (or more) detailed per-`print_step` summaries.
@@ -205,6 +211,34 @@ source("src/01c-calibration.R", local = TRUE)
 #'     held-out loss and complete optimization diagnostics, including retries.
 #'     optim_settings$analytic_gradient records the gradient choice.
 #'     Access the learning rate with calibration$w; there is no top-level w.}
+
+# Using a discrete spatial effect
+# ------------------------------
+# Start with a membership matrix A: one row per observation and one column
+# per region. A[i, r] is 1 when observation i belongs to region r, and 0 otherwise.
+# Its columns must follow the same region order as the graph penalty K.
+#
+# Do not pass A directly as X_GMRF. The coefficient updates use independent
+# Gaussian priors, so first transform the regional effects into coordinates
+# in which their penalty is the identity matrix:
+#   ee <- eigen(K, symmetric = TRUE)
+#   keep <- ee$values > 1e-10 * max(ee$values)
+#   V <- sweep(ee$vectors[, keep, drop = FALSE], 2,
+#              sqrt(ee$values[keep]), "/")
+#   X_GMRF <- A %*% V
+#   K_GMRF <- diag(ncol(V))
+# Then t(V) %*% K %*% V = I. For a connected graph with R regions, V has
+# R - 1 columns and the regional effects V %*% beta_spatial sum to zero.
+# The overall level is handled by the sampler's intercept.
+
+# K_GMRF describes the transformed coefficients, so supply the identity here,
+# not the original graph penalty K. The current Gaussian beta update assumes
+# this identity penalty; an arbitrary nonidentity K_GMRF is not supported.
+# theta_GMRF is get_theta(...)$root, the Weibull(0.5, theta_GMRF) scale for
+# the shared spatial VARIANCE. Returned tau draws are standard deviations.
+# Use id = NULL unless an additional independent random intercept is intended;
+# region membership already enters through X_GMRF. Leave Z_spat = NULL.
+
 MCMC_IWLS <- function(niter,
                       X_dummy = NULL,
                       X_cont = NULL,
