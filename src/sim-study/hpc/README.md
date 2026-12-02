@@ -46,6 +46,13 @@ The 50-run cap is easily increased after measuring memory and cluster throughput
 
 ## 1. Install once on Linux
 
+The optional crossed-spline comparison adds `m0_tp`, `m1_dr`, and `m5_tp`.
+Set `compare_splines=TRUE` in a new settings list to enable it, and
+`adaptive_kde=TRUE` to retain both Gaussian and normalized ssvkernel log-scores.
+The updated lockfile includes pracma 2.4.6 for that evaluator. Existing defaults
+still fit six models. Use a new study directory and measure the additional
+runtime before submitting the full comparison; see `local-pilot/README.md`.
+
 Copy the R project to a cluster workspace, including `.Rprofile`, `renv/activate.R`,
 `src/`, and **`sim-study/tanzania.gra`**. Do not copy the Mac `renv/library/`,
 compiled Stan binaries, or previous model caches. Use a workspace with enough
@@ -206,6 +213,24 @@ For each key such as `n1000_D3_X3_r015`:
 - `failures/KEY.rds`: latest R error and stage, if an attempt failed. A later
   successful result takes precedence; the earlier failure remains for inspection.
 
+The defaults `keep_ind_scores=TRUE` and `keep_KDE=TRUE` additionally retain
+observation-level test log-scores and CRPS, residual KDEs and predictive CDF grids under
+`result$test`. The grids average over joint posterior draws before checkpoint
+removal; they contain no draws themselves. `keep_KDE=FALSE` omits both KDEs and
+CDF grids from storage; they are still computed for CRPS. `cdf_grid_N=201L`
+controls the approximate CRPS resolution. `adaptive_kde=TRUE` enables both KDE methods; M1/M4 always use native
+predictive densities/CDFs. See the local-pilot README for object structure,
+evaluators, approximation details and examples. These additions do not alter
+fitting or mean test scores. Use a new study directory with the updated sources.
+
+Prediction intervals default to `predictive_interval_level=.95` for both
+quantile and shortest connected (`hpd`) intervals. Test score tables include
+`PI_quant_coverage`, `PI_hpd_coverage`, their mean widths, `PI_level`, and adaptive
+KDE versions when enabled. Coverage targets the observed test response, unlike
+the structural-effect CI coverage. Individual bounds and coverage indicators
+are retained under `result$test$predictive_intervals` when `keep_ind_scores=TRUE`.
+See the local-pilot README for definitions and rescoring saved CDF grids.
+
 A completed run is skipped. The skip also finishes any interrupted checkpoint
 cleanup. A fit checkpoint avoids refitting after an
 extraction failure; a saved extraction avoids repeating the bootstrap after a
@@ -252,7 +277,7 @@ Changing grids, interval probabilities or scoring later may require refitting.
 - One `n_DGP_predictor.rds` per setting: existing `aggregate_evaluations()`
   output, including bias/MAD/RMSE, coverage/width, counts, and per-replicate
   training errors. Regional metrics use only their own training observations.
-- `test-scores.csv`: one row per expected run/model; RMSE, MAE and log score.
+- `test-scores.csv`: one row per expected run/model; RMSE, MAE, log score and CRPS (lower is better).
 - `test-summary.csv`: their means across replicates and valid metric counts.
 - `inventory.csv`: expected runs with OK/MISSING/FAILED/UNREADABLE status.
 - `retry.csv`: only incomplete runs, in the original four-column format.

@@ -2,6 +2,9 @@
 # Existing fitting/statistical routines remain the source of every estimate.
 source("src/sim-study/00-progress.R")
 source("src/sim-study/00-summaries.R")
+source("src/sim-study/07-predictive-cdf.R")
+source("src/sim-study/07-predictive-intervals.R")
+source("src/sim-study/07-point-prediction-scores.R")
 
 study_config <- function() {
   # Each block of 24 rows covers every setting. Start with n=1000 / X3 so a
@@ -31,9 +34,9 @@ study_read <- function(path) {
 }
 
 study_sources <- function() {
-  files <- c("src/01a-utils.R", "src/01b-mcmc.R", "sim-study/tanzania.gra",
-    file.path("src/sim-study", c("00-progress.R", "00-summaries.R", "01-dgp.R", "02-worker.R", "02-worker-stan.R",
-      "03-extract.R", "06-evaluate.R", "07-test-evaluate.R", "08-pipeline.R",
+  files <- c("src/01a-utils.R", "src/01b-mcmc.R", "src/01c-calibration.R", "src/ssvkernel.R", "sim-study/tanzania.gra",
+    file.path("src/sim-study", c("00-progress.R", "00-models.R", "00-summaries.R", "01-dgp.R", "02-worker.R", "02-worker-stan.R", "02-worker-bases.R",
+      "03-extract.R", "06-evaluate.R", "07-test-evaluate.R", "07-kde-adaptive.R", "07-predictive-cdf.R", "07-predictive-intervals.R", "07-point-prediction-scores.R", "08-pipeline.R",
       "stan/nils-gbi.stan")))
   tools::md5sum(files)
 }
@@ -69,6 +72,12 @@ study_worker <- function(settings, model_file = NULL) {
   for (name in unique(fitting))
     e[[name]] <- settings[[name]]
   e$M5_CORES <- 1L
+  e$SPLINE_COMPARISON <- isTRUE(settings$compare_splines)
+  e$ADAPTIVE_KDE <- isTRUE(settings$adaptive_kde)
+  if (!is.null(settings$keep_ind_scores)) e$KEEP_IND_SCORES <- settings$keep_ind_scores
+  if (!is.null(settings$keep_KDE)) e$KEEP_KDE <- settings$keep_KDE
+  if (!is.null(settings$cdf_grid_N)) e$CDF_GRID_N <- settings$cdf_grid_N
+  if (!is.null(settings$predictive_interval_level)) e$PREDICTIVE_INTERVAL_LEVEL <- settings$predictive_interval_level
   if (!is.null(settings$parameter_probs)) e$POSTERIOR_PROBS <- settings$parameter_probs
   options(mc.cores = 1L)
   if (!is.null(model_file)) {
@@ -207,6 +216,7 @@ collect_study <- function(directory) {
   directory <- normalizePath(directory)
   manifest <- readRDS(file.path(directory, "manifest.rds"))
   config <- manifest$config; settings <- manifest$settings
+  level <- if(is.null(settings$predictive_interval_level)).95 else settings$predictive_interval_level
   keys <- study_key(config)
   inventory <- config
   inventory$status <- "MISSING"
@@ -235,7 +245,9 @@ collect_study <- function(directory) {
           identical(study_key(as.data.frame(record$scenario)), keys[i]))
         inventory$status[i] <- "OK"; inventory$seconds[i] <- record$timing[["total"]]
         evaluations[[j]] <- record$structural
-        all_scores[[as.character(i)]] <- cbind(config[rep(i, nrow(record$test$scores)), ], record$test$scores)
+        test_scores <- add_symmetric_width_scores(
+          add_predictive_interval_scores(add_crps_scores(record$test),level,keep_intervals=FALSE))$scores
+        all_scores[[as.character(i)]] <- cbind(config[rep(i, nrow(test_scores)), ], test_scores)
         timing[[as.character(i)]] <- cbind(config[i, ], as.data.frame(as.list(record$timing)))
       }
     }
@@ -245,23 +257,34 @@ collect_study <- function(directory) {
       row <- config[indices[j], ]
       evaluations[[j]] <- list(scenario = as.list(row[c("dgp", "predictor", "n", "replicate")]),
         grid = seq(-.5, .5, length.out = settings$grid_N), interval_probs = settings$probs,
-        models = setNames(vector("list", 6L), paste0("m", 0:5)))
+        models = setNames(vector("list", length(study_models(settings))), study_models(settings)))
     }
     summary <- aggregate_evaluations(evaluations)
     study_save(summary, file.path(directory, "summary", paste0(group, ".rds")))
     rm(evaluations, record, summary); gc(FALSE)
   }
   # Include missing runs explicitly in prediction-score tables, too.
-  for (i in which(inventory$status != "OK")) all_scores[[as.character(i)]] <- cbind(config[rep(i, 6L), ],
-    data.frame(model = paste0("m", 0:5), RMSE = NA_real_, MAE = NA_real_, log_score = NA_real_,
-      score_type = NA_character_, bandwidth = NA_real_, status = inventory$status[i]))
+  for (i in which(inventory$status != "OK")) {
+    models <- study_models(settings)
+    missing <- data.frame(model = models, RMSE = NA_real_, MAE = NA_real_, log_score = NA_real_, CRPS = NA_real_,
+      score_type = NA_character_, bandwidth = NA_real_, status = inventory$status[i])
+    if (isTRUE(settings$adaptive_kde)) {
+      missing$CRPS_ssvkernel <- NA_real_
+      missing$log_score_ssvkernel <- missing$adaptive_normalizer <- NA_real_
+      missing$adaptive_bandwidth_min <- missing$adaptive_bandwidth_max <- NA_real_
+    }
+    missing <- add_predictive_interval_scores(list(scores=missing),level,keep_intervals=FALSE)$scores
+    missing <- add_symmetric_width_scores(list(scores=missing))$scores
+    all_scores[[as.character(i)]] <- cbind(config[rep(i, length(models)), ], missing)
+  }
   scores <- do.call(rbind, all_scores); rownames(scores) <- NULL
   scores <- scores[order(scores$n, scores$dgp, scores$predictor, scores$replicate, scores$model), ]
   score_groups <- interaction(scores$n, scores$dgp, scores$predictor, scores$model, drop = TRUE)
   score_summary <- do.call(rbind, lapply(split(scores, score_groups), function(x) {
     out <- x[1L, c("n", "dgp", "predictor", "model")]
     out$n_runs <- nrow(x); out$n_ok <- sum(x$status == "OK")
-    for (metric in c("RMSE", "MAE", "log_score")) {
+    for (metric in c(intersect(c("RMSE", "MAE", "log_score", "log_score_ssvkernel", "CRPS", "CRPS_ssvkernel"), names(x)),
+      grep("^PI_(quant|hpd)_|^symmetric_width_",names(x),value=TRUE))) {
       valid <- !is.na(x[[metric]])
       out[[metric]] <- if (any(valid)) mean(x[[metric]][valid]) else NA_real_
       out[[paste0(metric, "_n")]] <- sum(valid)

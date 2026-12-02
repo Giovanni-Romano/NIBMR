@@ -55,7 +55,9 @@ make_sim_nils_stan_inits <- function(prepared, chains, seed = NULL,
 # The production M5 fit receives M0's stored inputs. Standalone Stan experiments
 # use the same shared setup, prior recipe and calibration routine as M0/M2.
 prepare_sim_nils_stan <- function(worker, dat, predictor, model_type, seed = NULL,
-                                  w = NULL, design = NULL, reference_fit = NULL) {
+                                  w = NULL, design = NULL, reference_fit = NULL,
+                                  calibration = NULL) {
+  calibration_reused <- !is.null(reference_fit) || !is.null(calibration)
   predictor <- match.arg(predictor, c("X1", "X2", "X3"))
   model_type <- match.arg(model_type, c("M0", "M2"))
   dd <- if (is.null(design)) worker$make_design_M0(dat, predictor,
@@ -72,13 +74,14 @@ prepare_sim_nils_stan <- function(worker, dat, predictor, model_type, seed = NUL
     setup <- worker$nils_setup(dd$X, dat$y)
     prior <- worker$nils_prior(dd, splines = model_type == "M0")
     loss <- list(k = setup$k, c = setup$c, s = setup$s)
-    calibration <- if (is.null(w)) worker$calibrate_nils(
+    if(is.null(calibration))calibration <- if (is.null(w)) worker$calibrate_nils(
       dd$X, dat$y, unname(setup$start), setup$k, setup$c, K_fold = 10L, seed = seed,
       optim_warn = worker$OPTIM_WARN, optim_retry = worker$OPTIM_RETRY,
       optim_retry_factor = worker$OPTIM_RETRY_FACTOR,
       cv_optim_control = worker$CV_OPTIM_CONTROL, optim_ntry_cv = worker$OPTIM_NTRY_CV,
       cv_analytic_gradient = worker$CV_ANALYTIC_GRADIENT) else
-        list(w = w, numerator = ncol(dd$X) / 2, mean_cv = NA_real_)
+        list(w = w, numerator = NA_real_, mean_cv = NA_real_)
+    if(!is.null(w))stopifnot(isTRUE(all.equal(w,calibration$w)))
     intercept_prior <- prior$intercept
     tau_prior <- list(a_tau = setNames(prior$a_tau[seq_len(n_ig)], tau_names[seq_len(n_ig)]),
                       b_tau = setNames(prior$b_tau[seq_len(n_ig)], tau_names[seq_len(n_ig)]),
@@ -87,6 +90,7 @@ prepare_sim_nils_stan <- function(worker, dat, predictor, model_type, seed = NUL
     # Reuse rather than recalibrate: a different optimizer, fold allocation or
     # numerator would change the posterior and confound the sampler comparison.
     loss <- reference_fit$loss
+    if(!is.null(calibration))stopifnot(isTRUE(all.equal(calibration$w,reference_fit$calibration$w)))
     calibration <- reference_fit$calibration
     intercept_prior <- reference_fit$intercept_prior
     tau_prior <- reference_fit$tau_prior
@@ -100,6 +104,7 @@ prepare_sim_nils_stan <- function(worker, dat, predictor, model_type, seed = NUL
     if (model_type == "M0") c(paste0("x1.s", seq_len(dd$d[1L])),
                               paste0("x2.s", seq_len(dd$d[2L]))),
     if (dd$s > 0L) paste0("gmrf", seq_len(dd$s)))
+  stopifnot(length(calibration$w)==1L,is.finite(calibration$w),calibration$w>0)
   stan_data <- list(n = nrow(dat), P = ncol(dd$X), X = dd$X, y = dat$y,
     k = as.vector(loss$k), c = loss$c, w = calibration$w, n_tau = ntau, n_ig = n_ig,
     tau_idx = as.integer(tau_idx), a_tau = array(tau_prior$a_tau, dim = n_ig),
@@ -109,7 +114,7 @@ prepare_sim_nils_stan <- function(worker, dat, predictor, model_type, seed = NUL
   list(data = stan_data, design = dd, calibration = calibration,
        fold_id = calibration$fold_id, coefficient_names = coefficient_names,
        tau_names = tau_names, loss = loss, intercept_prior = intercept_prior,
-       tau_prior = tau_prior, calibration_reused = !is.null(reference_fit))
+       tau_prior = tau_prior, calibration_reused = calibration_reused)
 }
 
 # Compile once per R session; retain the DSO for existing PSOCK experiments.
@@ -158,10 +163,12 @@ sample_sim_nils_stan <- function(worker, prepared, seed, chains, cores, control,
 }
 
 # M5 is M0 sampled with Stan/NUTS. run_cell supplies M0's design and target.
-fit_nils_stan <- function(dat, predictor, seed = NULL, design = NULL, reference_fit = NULL) {
+fit_nils_stan <- function(dat, predictor, seed = NULL, design = NULL, reference_fit = NULL,
+                           calibration = NULL) {
   worker <- environment(sys.function())
   prepared <- prepare_sim_nils_stan(worker, dat, predictor, "M0", seed,
-                                   design = design, reference_fit = reference_fit)
+                                   design = design, reference_fit = reference_fit,
+                                   calibration = calibration)
   sample_sim_nils_stan(worker, prepared, seed, worker$M5_CHAINS, worker$M5_CORES,
                       worker$M5_CONTROL, worker$M5_INIT_METHOD)
 }
@@ -211,8 +218,9 @@ load_sim_study_stan <- function(project_dir = ".", benchmarks = FALSE,
   worker$fit_nils_gbi_iwls <- worker$fit_nils_gbi
   prepare <- prepare_sim_nils_stan
   worker$prepare_nils_stan <- function(dat, predictor, model_type, seed = NULL, w = NULL,
-                                           design = NULL, reference_fit = NULL)
-    prepare(worker, dat, predictor, model_type, seed, w, design, reference_fit)
+                                           design = NULL, reference_fit = NULL,
+                                           calibration = NULL)
+    prepare(worker, dat, predictor, model_type, seed, w, design, reference_fit, calibration)
   make_inits <- make_sim_nils_stan_inits
   worker$STAN_INIT_METHOD <- init_method
   worker$make_nils_stan_inits <- function(prepared, seed = NULL,
@@ -227,8 +235,10 @@ load_sim_study_stan <- function(project_dir = ".", benchmarks = FALSE,
       cache$model <- rstan::stan_model(file = model_file, auto_write = FALSE, save_dso = TRUE)
     cache$model
   }
-  worker$fit_nils_gbi <- function(dat, predictor, model_type, seed = NULL, design = NULL) {
-    prepared <- worker$prepare_nils_stan(dat, predictor, model_type, seed, design = design)
+  worker$fit_nils_gbi <- function(dat, predictor, model_type, seed = NULL, design = NULL,
+                                calibration = NULL) {
+    prepared <- worker$prepare_nils_stan(dat, predictor, model_type, seed, design = design,
+      calibration = calibration)
     sample_sim_nils_stan(worker, prepared, seed, chains, cores, control, worker$STAN_INIT_METHOD)
   }
   worker$run_nils_cell <- function(dgp, predictor, n, replicate, seed_base = 0,

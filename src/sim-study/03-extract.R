@@ -7,6 +7,7 @@
 # === === === === === === === === === === === === === === === === === === ===
 
 source("src/sim-study/00-progress.R", local = TRUE)
+source("src/sim-study/00-models.R", local = TRUE)
 library(coda)
 
 # Naming and centering conventions used below
@@ -557,12 +558,14 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
 
 
     for (mod in models){
-      if (mod == "m4" && is.null(s$fits[[mod]]$draws)) {
+      family <- model_family(mod)
+      decomposed <- !is.null(des[[mod]]$dr1)
+      if (family == "m4" && is.null(s$fits[[mod]]$draws)) {
         res[mod] <- list(NULL)
         next
       }
 
-      if (mod == "m3"){
+      if (family == "m3"){
         beta <- s$fits[[mod]]$beta
         draws <- matrix(beta, ncol = length(beta))
         colnames(draws) <- names(beta)
@@ -578,7 +581,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
 
       spat_idx <- NULL
       if (pred == "X3") {
-        spat_idx <- grep(if (mod == "m4") "^region" else "^gmrf", colnames(draws))
+        spat_idx <- grep(if (family == "m4") "^region" else "^gmrf", colnames(draws))
       }
 
       # M0/M2/M3/M5 use equal-region centering: sum_r gamma_r = 0.
@@ -586,7 +589,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
       # Recenter their regional effects and shift each draw's intercept so all
       # fitted predictions are preserved. Legacy M4 fits without regional
       # coefficients retain their previous, nonspatial extraction.
-      if (pred == "X3" && (mod == "m1" || (mod == "m4" && length(spat_idx) > 0L))) {
+      if (pred == "X3" && (family == "m1" || (family == "m4" && length(spat_idx) > 0L))) {
         spatial_idx <- spat_idx
         intercept_idx <- match("Intercept", colnames(draws))
         stopifnot(length(spatial_idx) > 0L, !is.na(intercept_idx), !anyNA(first_row))
@@ -599,7 +602,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
         X[, spatial_idx] <- sweep(X[, spatial_idx, drop = FALSE], 2L, a, "-")
       }
 
-      if (mod %in% c("m0", "m5")){
+      if (decomposed){
         dr1 <- des[[mod]]$dr1
         dr2 <- des[[mod]]$dr2
 
@@ -610,7 +613,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
         new_Z2 <- new_B2 %*% dr2$Trafo
 
         new_X <- cbind(1, new_xtilde1, new_xtilde2, new_Z1, new_Z2)
-      } else if (mod == "m1"){
+      } else if (family == "m1"){
         sm <- des[[mod]]$full_info$mu$smooth.construct
         sm1 <- sm$`s(x1)`
         sm2 <- sm$`s(x2)`
@@ -619,9 +622,9 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
         new_TP2 <- PredictMat(sm2, setNames(data.frame(new_x), sm2$term))
 
         new_X <- cbind(1, new_TP1, new_TP2)
-      } else if (mod == "m2" | mod == "m4") {
+      } else if (family %in% c("m2", "m4")) {
         new_X <- cbind(1, new_xtilde1, new_xtilde2)
-      } else if (mod == "m3"){
+      } else if (family == "m3"){
 
         bs1 <- des[[mod]]$bs1
         bs2 <- des[[mod]]$bs2
@@ -647,7 +650,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
 
       effects_idx <- lapply(effects_idx, function(x) if (length(x) == 0) NULL else x)
 
-      if (mod != "m3"){
+      if (family != "m3"){
 
         point_est <- point_est_grid <- CI_quant <- CI_hpd <- vector(mode = "list", length = length(effects_idx))
         names(point_est) <- names(point_est_grid) <- names(CI_quant) <- names(CI_hpd) <- names(effects_idx)
@@ -753,7 +756,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
         res[[mod]] <- list(point_est = point_est, point_est_grid = point_est_grid,
                            CI_quant = CI_quant, CI_hpd = CI_hpd)
 
-      } else if (mod == "m3") {
+      } else if (family == "m3") {
         point_est <- point_est_grid <- CI_quant <- setNames(
           vector("list", length(effects_idx)), names(effects_idx))
         boot_out <- m3_na_intervals(new_x, if (pred == "X3") region_levels else NULL)
@@ -796,7 +799,7 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
       # as mean(intercept) + mean(f). This shortcut is NOT valid for intervals.
       res[[mod]]$point_est$f_full <- point_est$int + point_est$f
       res[[mod]]$point_est$fcont_full <- point_est$int + point_est$fcont
-      if (mod == "m3") {
+      if (family == "m3") {
         res[[mod]]$point_est_grid$fcont_full <- point_est_grid$int + point_est_grid$fcont
         res[[mod]]$CI_quant$fcont_full <- boot_out$fcont_full
         res[[mod]]$point_est_grid$f_full <- if (is.list(point_est_grid$f)) {
@@ -811,12 +814,12 @@ results_on_train <- function(s, xval_l = -0.5, xval_u = 0.5, xval_N = 100,
       # Empirical affine projection gives a scalar slope in original x units.
       # For M0/M2/M4/M5 this equals coefficient / sd(x). For M3 it separates the
       # fitted spline without changing it. M1 has no requested slope summary.
-      if (mod != "m1") for (j in 1:2) {
+      if (family != "m1" || decomposed) for (j in 1:2) {
         x <- dat[[paste0("x", j)]]
         weights <- (x - mean(x)) / sum((x - mean(x))^2)
         key <- paste0("slope", j)
         effect <- paste0("f", j)
-        if (mod == "m3") {
+        if (family == "m3") {
           res[[mod]]$point_est[[key]] <- sum(point_est[[effect]] * weights)
           res[[mod]]$CI_quant[[key]] <- boot_out[[key]]
         } else {

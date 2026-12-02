@@ -1,4 +1,5 @@
 # Compact archives: empirical posterior summaries, not posterior draws.
+source("src/sim-study/00-models.R", local = TRUE)
 # Ten fixed probabilities include the median, 95% interval and upper tail.
 POSTERIOR_PROBS <- c(.025, .05, .10, .25, .50, .75, .90, .95, .975, .99)
 
@@ -88,6 +89,7 @@ nils_moment_flags <- function(fit, design) {
 }
 
 compact_fit <- function(fit, model, design, probs = POSTERIOR_PROBS) {
+  model <- model_family(model)
   if (model == "m3") return(list(type = "frequentist", estimates = fit$beta,
     optimization = fit[intersect(c("method", "value", "convergence", "message", "all",
                                    "optim_settings", "loss"), names(fit))]))
@@ -138,7 +140,7 @@ compact_fit <- function(fit, model, design, probs = POSTERIOR_PROBS) {
     args$mean_exists <- moments$mean; args$sd_exists <- moments$sd
   }
   metadata <- fit[intersect(c("calibration", "loss", "intercept_prior", "tau_prior",
-                             "stan_settings", "schedule", "selected", "elpd"), names(fit))]
+                             "stan_settings", "schedule", "selected", "elpd", "spline_basis", "continuous_prior"), names(fit))]
   if (!is.null(native_family)) metadata$family <- native_family
   list(type = "posterior", parameters = do.call(parameter_summary, args),
     chains = chain_description(chain), sampler = sampler,

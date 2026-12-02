@@ -1,7 +1,7 @@
 # Shared NIL calibration: the R sampler and Stan backend use the same folds,
-# objective, gradient, retries and P/2 numerator. Extracted without changing
+# objective, gradient, retries and the implemented 1/2 numerator. Extracted without changing
 # the original arithmetic or RNG order.
-calibrate_nils <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
+calibrate_nils_uilc <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
                            link = identity, link_prime = function(x) rep(1, length(x)),
                            K_fold = 10L, seed = NULL, verbose = 0,
                            optim_warn = FALSE, optim_retry = TRUE, optim_retry_factor = 5,
@@ -84,6 +84,16 @@ calibrate_nils <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
                              control = cv_optim_control, analytic_gradient = cv_analytic_gradient))
 }
 
+# Keep UILC as the default, including its arithmetic, return value and RNG use.
+# The other methods require a posterior_sampler callback; see 01c-calibration.R.
+calibrate_nils <- function(..., method = c("uilc", "bissiri", "syring_martin")) {
+  method <- match.arg(method)
+  fun <- switch(method, uilc = calibrate_nils_uilc,
+    bissiri = calibrate_nils_bissiri, syring_martin = calibrate_nils_syring_martin)
+  fun(...)
+}
+source("src/01c-calibration.R", local = TRUE)
+
 # MCMC SAMPLER (MAIN) ----
 #' MCMC sampler (IWLS proposals) for additive mode regression with binary,
 #' continuous (linear + DR-nonlinear) and spatial terms plus random intercepts.
@@ -102,10 +112,9 @@ calibrate_nils <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
 #' intercepts and sigma2_u, (iii) samples the block variances from their
 #' inverse-Gamma full conditionals, and (iv) stores the draws. The
 #' generalized-Bayes weight `w` is again set by K-fold cross-validation with the
-#' UILC numerator w_num = P/2 (P = 1 + q + p + sum(d) + s). The global
-#' intercept has a fixed N(intercept_mean, intercept_sd^2) prior. Conditional
-#' on the block variances, each regression coefficient contributes 1/2 to the
-#' numerator. Random effects and variance hyperparameters are not counted in P.
+#' implemented UILC numerator w_num = 1/2. The global
+#' intercept has a fixed N(intercept_mean, intercept_sd^2) prior. The historical
+#' UILC arithmetic is preserved; coverage calibration is an explicit alternative.
 #'
 #' @param niter Integer, number of MCMC iterations.
 #' @param X_dummy Numeric design matrix of binary/indicator covariates (n x q);
@@ -172,6 +181,11 @@ calibrate_nils <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
 #'   explicitly reproduce optim's maxit=100 and reltol=sqrt(machine epsilon).
 #' @param cv_analytic_gradient Use the analytical training-loss gradient in
 #'   calibration (default TRUE). FALSE restores BFGS numerical differentiation.
+#' @param calibration Optional existing calibration list containing w; skips CV
+#'   and reuses that weight, for example across simulation replicates.
+#' @param calibration_method "uilc" (default), "bissiri", or "syring_martin".
+#' @param calibration_control Extra arguments to calibrate_nils(), including a
+#'   posterior_sampler callback and X_eval for the coverage-based methods.
 #'   Changing this can change fold optima, the calibrated w and posterior draws.
 #'
 #' @return A list with
@@ -186,7 +200,7 @@ calibrate_nils <- function(X, y, beta0, k, c, freq = rep(1, nrow(X)),
 #'   \item{logpost}{niter x (1 + q + p+p_nonlin + n_sp_up) matrix of log-full-conditionals.}
 #'   \item{intercept_prior}{List containing the fixed Gaussian prior mean and sd.}
 #'   \item{calibration}{List containing w (the estimated generalized-Bayes
-#'     weight), numerator (P/2), and mean_cv (the weighted mean held-out loss).
+#'     weight), numerator (1/2), and mean_cv (the weighted mean held-out loss).
 #'     fold_id stores observation-to-fold assignments; folds stores each fold's
 #'     held-out loss and complete optimization diagnostics, including retries.
 #'     optim_settings$analytic_gradient records the gradient choice.
@@ -219,7 +233,9 @@ MCMC_IWLS <- function(niter,
                       optim_retry_factor = 5,
                       cv_optim_control = list(maxit = 100L, reltol = sqrt(.Machine$double.eps)),
                       optim_ntry_cv = 5L,
-                      cv_analytic_gradient = TRUE) {
+                      cv_analytic_gradient = TRUE,
+                      calibration = NULL, calibration_method = "uilc",
+                      calibration_control = list()) {
   
   cat("Fitting starts at: ", format(Sys.time(), "%H:%M:%S"), "\n")
   
@@ -293,17 +309,22 @@ MCMC_IWLS <- function(niter,
   #                 paste0("spatial_DR", 1:ncol(Z_spat)))
   
   # --- Estimate w ---
-  # Conditional on the block variances, the closed-form UILC numerator is
-  # the number of Gaussian-prior regression coefficients divided by 2.
-  # Here the informative coefficients are 1 intercept + q binary + p linear + sum(d) nonlinear
-  # DR-basis + s spatial coefficients (all have Gaussian priors),
-  # so w_num = (1 + q + p + sum(d) + s) / 2 = P / 2.
-  calibration <- calibrate_nils(X, y, beta0, k, c, freq = freq,
-                                link = link, link_prime = link_prime, K_fold = K_fold, seed = seed, verbose = verbose,
-                                optim_warn = optim_warn, optim_retry = optim_retry, optim_retry_factor = optim_retry_factor,
-                                cv_optim_control = cv_optim_control, optim_ntry_cv = optim_ntry_cv,
-                                cv_analytic_gradient = cv_analytic_gradient)
+  # A supplied calibration reuses w, e.g. across simulation replicates. Otherwise
+  # the default remains exactly the historical UILC calculation (numerator 1/2).
+  if(!is.null(id) && is.null(calibration) && calibration_method!='uilc')
+    stop('Calibrate random-effect predictors with an augmented design externally, then supply calibration.')
+  if (is.null(calibration)) {
+    args <- list(X=X,y=y,beta0=beta0,k=k,c=c,freq=freq,link=link,
+                 link_prime=link_prime,seed=seed,verbose=verbose)
+    if (calibration_method == "uilc") args <- c(args,list(K_fold=K_fold,
+      optim_warn=optim_warn,optim_retry=optim_retry,optim_retry_factor=optim_retry_factor,
+      cv_optim_control=cv_optim_control,optim_ntry_cv=optim_ntry_cv,
+      cv_analytic_gradient=cv_analytic_gradient))
+    args[names(calibration_control)] <- calibration_control
+    calibration <- do.call(calibrate_nils,c(args,list(method=calibration_method)))
+  } else if(!is.null(seed))set.seed(seed)
   w <- calibration$w
+  stopifnot(length(w)==1L,is.finite(w),w>0)
   
   
   # --- Storage ---

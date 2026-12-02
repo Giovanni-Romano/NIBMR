@@ -1,5 +1,15 @@
 # B2: independent response prediction on a fixed test realization per DGP.
 # Source after the worker definitions. This file defines helpers only.
+source("src/sim-study/00-models.R", local = TRUE)
+source("src/sim-study/07-kde-adaptive.R", local = TRUE)
+source("src/sim-study/07-predictive-cdf.R", local = TRUE)
+source("src/sim-study/07-predictive-intervals.R", local = TRUE)
+source("src/sim-study/07-point-prediction-scores.R", local = TRUE)
+ADAPTIVE_KDE <- FALSE # TRUE retains both the original and adaptive log-scores.
+KEEP_IND_SCORES <- TRUE
+KEEP_KDE <- TRUE # Also retains predictive CDF grids, averaged over joint draws.
+CDF_GRID_N <- 201L
+PREDICTIVE_INTERVAL_LEVEL <- .95
 
 # Replicate 101 is reserved for testing in the R=100 study. Each DGP has ONE
 # common covariate/error/region realization; y changes with predictor X1-X3.
@@ -26,16 +36,18 @@ make_test_sets <- function(seed_base = 0, replicate = 101L, n_test = 500L) {
 # regional coding come from TRAINING, never from the new covariate sample.
 newdata_design <- function(s, model, newdata) {
   dat <- s$scenario$dat; dd <- s$designs[[model]]
+  family <- model_family(model)
   spatial <- s$scenario$predictor == "X3"
   if (spatial) {
     newdata$region <- factor(as.character(newdata$region), levels = levels(dat$region))
     stopifnot(!anyNA(newdata$region))
   }
-  if (model == "m1") {
+  if (family == "m1") {
+    if (isTRUE(dd$bamlss_dr)) newdata <- bamlss_DR_data(newdata, dat)
     sm <- dd$full_info$mu$smooth.construct
     return(cbind(1, do.call(cbind, lapply(sm, mgcv::PredictMat, data = newdata))))
   }
-  if (model == "m3") {
+  if (family == "m3") {
     X <- cbind(1, mgcv::PredictMat(dd$bs1, data.frame(x = newdata$x1)),
                   mgcv::PredictMat(dd$bs2, data.frame(x = newdata$x2)))
     if (spatial) X <- cbind(X, dd$region_contrasts[match(as.character(newdata$region), dd$region_levels), , drop = FALSE])
@@ -43,12 +55,12 @@ newdata_design <- function(s, model, newdata) {
   }
   scaled <- newdata
   for (key in c("x1", "x2")) scaled[[key]] <- (newdata[[key]] - mean(dat[[key]])) / sd(dat[[key]])
-  if (model == "m4") {
+  if (family == "m4") {
     form <- if (spatial) ~ x1 + x2 + region else ~ x1 + x2
     return(model.matrix(form, scaled, contrasts.arg = attr(dd$X, "contrasts")))
   }
   X <- cbind(1, scaled$x1, scaled$x2)
-  if (model %in% c("m0", "m5")) X <- cbind(X,
+  if (family %in% c("m0", "m5")) X <- cbind(X,
     mgcv::PredictMat(dd$dr1$smooth_object, data.frame(x = newdata$x1)) %*% dd$dr1$Trafo,
     mgcv::PredictMat(dd$dr2$smooth_object, data.frame(x = newdata$x2)) %*% dd$dr2$Trafo)
   if (spatial) X <- cbind(X, dd$X_GMRF[match(as.character(newdata$region), as.character(dat$region)), , drop = FALSE])
@@ -59,7 +71,7 @@ newdata_design <- function(s, model, newdata) {
 # Use raw stored coefficients with the raw design, including its intercept.
 predict_unseen <- function(s, model, newdata) {
   fit <- s$fits[[model]]
-  B <- if (model == "m3") matrix(fit$beta, nrow = 1L) else fit$draws
+  B <- if (model_family(model) == "m3") matrix(fit$beta, nrow = 1L) else fit$draws
   if (is.null(B)) return(NULL)
   X <- newdata_design(s, model, newdata)
   stopifnot(ncol(X) == ncol(B))
@@ -135,9 +147,13 @@ smoothed_ald_log_density <- function(residual, sigma, eps = .01) {
 # bamlss uses sigma^2 as the ALD scale. Predict all scale draws in native row
 # order, then transpose to the coefficient-draw convention. Use the saved eps;
 # normalization affects scoring only, not the native fit or posterior draws.
-m1_log_density <- function(fit, newdata, eta, y) {
+m1_scale_draws <- function(fit, newdata, ndraws) {
   sigma <- as.matrix(predict(fit$fit, newdata = newdata, model = "sigma", type = "parameter", FUN = identity))
-  sigma <- t(matrix(as.numeric(sigma), nrow = nrow(newdata), ncol = nrow(eta)))
+  t(matrix(as.numeric(sigma), nrow = nrow(newdata), ncol = ndraws))
+}
+
+m1_log_density <- function(fit, newdata, eta, y, sigma = NULL) {
+  if (is.null(sigma)) sigma <- m1_scale_draws(fit, newdata, nrow(eta))
   eps <- get("eps", environment(fit$fit$family$d))
   smoothed_ald_log_density(sweep(-eta, 2L, y, "+"), sigma, eps)
 }
@@ -166,45 +182,117 @@ kde_log_density <- function(x, kde, chunk_size = 256L) {
 
 # B2 scores use observed test RESPONSES. No refitting, bootstrap, test-based
 # family selection or test-based bandwidth tuning is performed here.
-evaluate_test_sample <- function(s, test_set, bw = NULL, chunk_size = 256L) {
+evaluate_test_sample <- function(s, test_set, bw = NULL, chunk_size = 256L,
+                                 adaptive_kde = ADAPTIVE_KDE, adaptive_grid_N = 500L,
+                                 keep_ind_scores = KEEP_IND_SCORES, keep_KDE = KEEP_KDE,
+                                 cdf_grid_N = CDF_GRID_N,
+                                 predictive_interval_level = PREDICTIVE_INTERVAL_LEVEL) {
   stopifnot(identical(s$scenario$dgp, test_set$dgp))
   if (s$scenario$replicate == test_set$replicate)
     stop("The reserved test replicate cannot also be used as training data.")
   dat <- test_set$dat
   y <- test_set$y[[s$scenario$predictor]]
-  scores <- do.call(rbind, lapply(names(s$fits), function(model) {
+  evaluated <- lapply(names(s$fits), function(model) {
     fit <- s$fits[[model]]
+    family <- model_family(model)
     eta <- predict_unseen(s, model, dat)
-    type <- if (model %in% c("m0", "m2", "m5")) "KDE_posterior_predictive" else
-      if (model == "m3") "KDE_plugin" else "posterior_predictive"
+    type <- if (family %in% c("m0", "m2", "m5")) "KDE_posterior_predictive" else
+      if (family == "m3") "KDE_plugin" else "posterior_predictive"
     row <- data.frame(model = model, RMSE = NA_real_, MAE = NA_real_, log_score = NA_real_,
                       score_type = type, bandwidth = NA_real_, status = "OK")
-    if (is.null(eta)) {row$status <- "FAILURE"; return(row)}
+    if (adaptive_kde) {
+      row$log_score_ssvkernel <- NA_real_
+      row$adaptive_normalizer <- NA_real_
+      row$adaptive_bandwidth_min <- row$adaptive_bandwidth_max <- NA_real_
+    }
+    point_score <- adaptive_score <- rep(NA_real_, length(y))
+    kdes <- grids <- list()
+    finish <- function() {
+      individual <- if (keep_ind_scores) data.frame(model = model,
+        test_point = seq_along(y), response = y,
+        prediction = if(is.null(eta))NA_real_ else colMeans(eta),
+        log_score = point_score, status = row$status)
+      if (keep_ind_scores && adaptive_kde) individual$log_score_ssvkernel <- adaptive_score
+      list(scores = row, ind_scores = individual, KDE = kdes, predictive_CDF = grids)
+    }
+    if (is.null(eta)) {row$status <- "FAILURE"; return(finish())}
     error <- y - colMeans(eta)
     row$RMSE <- sqrt(mean(error^2)); row$MAE <- mean(abs(error))
     residual <- sweep(-eta, 2L, y, "+")
-    if (model %in% c("m0", "m2", "m3", "m5")) {
-      B <- if (model == "m3") matrix(fit$beta, nrow = 1L) else fit$draws
+    if (family %in% c("m0", "m2", "m3", "m5")) {
+      B <- if (family == "m3") matrix(fit$beta, nrow = 1L) else fit$draws
       train_hat <- drop(s$designs[[model]]$X %*% colMeans(B))
-      kde <- fit_residual_kde(s$scenario$dat$y - train_hat, bw)
+      training_residuals <- s$scenario$dat$y - train_hat
+      kde <- fit_residual_kde(training_residuals, bw)
       row$bandwidth <- kde$bandwidth
       log_density <- matrix(kde_log_density(as.numeric(residual), kde, chunk_size), nrow = nrow(eta))
-    } else if (model == "m1" && !is.null(fit$fit)) {
-      log_density <- m1_log_density(fit, dat, eta, y)
-    } else if (model == "m4" && !is.null(fit$distribution_draws)) {
+      if (adaptive_kde) {
+        adaptive <- fit_adaptive_residual_kde(training_residuals, adaptive_grid_N)
+        ld <- matrix(adaptive_log_density(as.numeric(residual), adaptive, chunk_size), nrow = nrow(eta))
+        adaptive_score <- row_log_mean_exp(t(ld))
+        row$log_score_ssvkernel <- mean(adaptive_score)
+        row$adaptive_normalizer <- adaptive$normalizer
+        row$adaptive_bandwidth_min <- min(adaptive$bandwidth)
+        row$adaptive_bandwidth_max <- max(adaptive$bandwidth)
+      }
+      # CDFs are needed for CRPS even when they are not retained.
+      kdes$nrd0 <- retain_residual_kde(kde, "nrd0")
+      if (adaptive_kde) kdes$ssvkernel <- retain_residual_kde(adaptive, "ssvkernel")
+      grids <- lapply(kdes, function(k) predictive_cdf_grid(eta,
+        function(r) matrix(kde_cdf(as.numeric(r), k, interpolate = TRUE), nrow(r)),
+        range(k$cdf_grid), y, cdf_grid_N,
+        error_scale = max(IQR(k$residuals), median(k$bandwidth))))
+    } else if (family == "m1" && !is.null(fit$fit)) {
+      if (isTRUE(s$designs[[model]]$bamlss_dr)) dat <- bamlss_DR_data(dat, s$scenario$dat)
+      sigma <- m1_scale_draws(fit, dat, nrow(eta))
+      log_density <- m1_log_density(fit, dat, eta, y, sigma)
+      # Current M1 specifications have an intercept-only scale predictor.
+      stopifnot(max(abs(sigma - sigma[, 1L])) < 1e-10)
+      eps <- get("eps", environment(fit$fit$family$d))
+      table <- smoothed_ald_cdf_table(sigma[, 1L], eps)
+      extent <- max(table$scale) * table$step * (ncol(table$mass) - 1L)
+      grids$native <- predictive_cdf_grid(eta, function(r) smoothed_ald_cdf(r, table),
+        c(-extent, extent), y, cdf_grid_N,
+        error_scale = median(sqrt(table$scale * (table$scale + sqrt(eps)))))
+    } else if (family == "m4" && !is.null(fit$distribution_draws)) {
       stopifnot(nrow(fit$distribution_draws) == nrow(eta))
       log_density <- gud_log_density(residual, fit$selected, fit$distribution_draws)
+      bounds <- gud_cdf_bounds(fit$selected, fit$distribution_draws)
+      F <- function(x) mean(gud_cdf(matrix(x, nrow(eta), 1L), fit$selected, fit$distribution_draws))
+      quartiles <- vapply(c(.25, .75), function(p)
+        uniroot(function(x) F(x) - p, bounds)$root, numeric(1))
+      grids$native <- predictive_cdf_grid(eta,
+        function(r) gud_cdf(r, fit$selected, fit$distribution_draws), bounds, y,
+        cdf_grid_N, error_scale = diff(quartiles))
     } else {
       # Older saved M4 objects may have beta draws but no distribution draws.
       row$status <- "MISSING_DISTRIBUTION_DRAWS"
-      return(row)
+      return(finish())
     }
-    row$log_score <- mean(row_log_mean_exp(t(log_density)))
-    row
-  }))
+    point_score <- row_log_mean_exp(t(log_density))
+    row$log_score <- mean(point_score)
+    finish()
+  })
+  names(evaluated) <- names(s$fits)
+  scores <- do.call(rbind, lapply(evaluated, `[[`, "scores"))
   rownames(scores) <- NULL
-  list(scenario = s$scenario[c("dgp", "predictor", "n", "replicate", "seed")],
+  out <- list(scenario = s$scenario[c("dgp", "predictor", "n", "replicate", "seed")],
        test = test_set[c("dgp", "replicate", "seed", "n")],
        settings = s$settings, selected_m4 = s$fits$m4$selected,
-       kde_bandwidth_rule = if (is.null(bw)) "nrd0" else "fixed", scores = scores)
+       kde_bandwidth_rule = if (is.null(bw)) "nrd0" else "fixed",
+       adaptive_kde = if (adaptive_kde) list(method = "ssvkernel balloon", grid_N = adaptive_grid_N,
+         tails = "constant endpoint bandwidth", normalization = "whole real line") else NULL,
+       scores = scores)
+  if (keep_ind_scores) {
+    out$ind_scores <- do.call(rbind, lapply(evaluated, `[[`, "ind_scores"))
+    rownames(out$ind_scores) <- NULL
+  }
+  out$KDE <- lapply(evaluated, `[[`, "KDE")
+  out$predictive_CDF <- lapply(evaluated, `[[`, "predictive_CDF")
+  out$cdf_grid_N <- cdf_grid_N
+  out <- add_crps_scores(out)
+  out <- add_predictive_interval_scores(out,predictive_interval_level,keep_intervals=keep_ind_scores)
+  out <- add_symmetric_width_scores(out)
+  if (!keep_KDE) out[c("KDE", "predictive_CDF")] <- NULL
+  out
 }

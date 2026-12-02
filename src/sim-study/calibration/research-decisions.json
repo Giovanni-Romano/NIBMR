@@ -1,0 +1,81 @@
+{
+  "recorded_on": "2026-11-30",
+  "relative_path_base": "R/ directory of the ModeRegression project",
+  "purpose": "Preserve the calibration experiment's interpretation for Giovanni's later LaTeX notes and code documentation. Proposed predictive extensions remain discussion only.",
+  "completed_new_calibration_experiment": {
+    "scenario": "D4-X1, n=250, TPRS k=10",
+    "calibration_replicate": 1,
+    "validation_replicates": [2, 3, 4, 5, 6, 7, 8, 9, 10],
+    "bootstrap_samples": 100,
+    "report": "sim-study/runs/calibration-toy-20261128-final/index.html",
+    "other_completed_Bissiri_or_Syring_Martin_scenarios": []
+  },
+  "reference_estimator": {
+    "definition": "Original-data empirical NIL minimizer in the fixed 19-coefficient TPRS design; no smoothing penalty or Bayesian prior. Evaluate its fitted full predictor on the grid.",
+    "observed_loss_scales": "Fixed within the default bootstrap; optional re-estimation is supported.",
+    "full_data_optimization_starts": 1000,
+    "bootstrap_optimization_starts": 100,
+    "global_optimality": "Not established by finite multistart optimization.",
+    "Bissiri_role": "Centering and bootstrap distribution used to construct basic pointwise frequentist confidence intervals.",
+    "Syring_Martin_role": "Fixed empirical plug-in reference checked against each bootstrap posterior credible interval; it is a line, not a reference band or final Bayesian estimate."
+  },
+  "interval_audit_on_calibration_replicate_1": {
+    "mean_frequentist_basic_interval_width": 2.661924,
+    "mean_UILC_Bayesian_equal_tailed_interval_width": 1.112464,
+    "mean_Bissiri_Bayesian_equal_tailed_interval_width": 0.655191,
+    "fraction_grid_where_frequentist_intervals_are_narrower_than_either_Bayesian_set": 0,
+    "fraction_grid_with_population_NIL_target_inside_observed_frequentist_intervals": 0.7992,
+    "reference_RMSE_against_population_NIL_target": 0.588155,
+    "UILC_posterior_mean_RMSE_against_population_NIL_target": 0.294454,
+    "Bissiri_posterior_mean_RMSE_against_population_NIL_target": 0.505619,
+    "figure": "sim-study/runs/calibration-toy-20261128-final/qa/questions-intervals.png"
+  },
+  "interpretation_to_preserve": [
+    "Giovanni identifies the location and excessive wiggliness of the unpenalized frequentist objects as the central problem, rather than their width relative to Bayesian intervals.",
+    "Our Bissiri implementation depends on the quality of its frequentist confidence intervals. Our Syring-Martin implementation also depends on a potentially unstable unpenalized empirical reference.",
+    "Increasing w strengthens the data loss relative to the smoothing prior, changing the fit as well as its spread. Probability matching can encourage movement toward an overfitted empirical estimate.",
+    "These findings should be discussed in the future LaTeX calibration-experiment section and documentation comments."
+  ],
+  "qualifications_for_future_writing": [
+    "The value 0.7992 is the fraction of grid points covered by one observed interval collection. It is not an estimate of repeated-sampling frequentist coverage across datasets.",
+    "One finite-sample scenario does not establish that either published calibration method is unreliable in general, or that all problems are caused solely by lack of penalization.",
+    "D4 errors have mode 1.288854 rather than zero. The saved structural signal differs from both the conditional mode and the population NIL target. This is an evaluation-target mismatch, not by itself proof of statistical-model misspecification.",
+    "The Syring-Martin search also stopped because of a bootstrap MCMC failure. Distinguish this computational issue from reference-estimator quality.",
+    "Bissiri's calibration-dataset matching criterion passed, but five of nine held-out fits failed sampling checks. Do not rank methods using unreliable fits."
+  ],
+  "other_settings_available_for_UILC_only": {
+    "source": "sim-study/runs/bocconi-m5-validation/scores.csv",
+    "scope": "Noncentred M5, n=250, TPRS k=10, two validation replicates per setting; original full-predictor equal-tailed interval coverage, averaged across replicates.",
+    "D1": {"X1": 1.0, "X2": 0.8682},
+    "D2": {"X1": 1.0, "X2": 0.9616},
+    "D3": {"X1": 0.8666, "X2": 0.8628},
+    "interpretation": "Baseline results only. They do not measure performance of the two new calibrations; two replicates cannot establish nominal coverage."
+  },
+  "Wu_Martin_2021_review": {
+    "paper": "../biblio/Generalized-Bayes/08 - Wu, Martin (2021, arXiv) - Calibrating generalized predictive distribution.pdf",
+    "arxiv": "https://arxiv.org/abs/2107.01688",
+    "key_sections": ["3.2", "3.3", "6"],
+    "predictive": "f_eta(y|x,D) proportional to integral p_theta(y|x)^eta Pi(dtheta|D); a=eta, b=c=1. The posterior remains fixed as eta changes.",
+    "computation": "One posterior fit per bootstrap dataset; reuse its draws for all predictive-temperature candidates.",
+    "distinction_from_NIL_w": "Tuning only the posterior learning rate w while leaving the predictive error density fixed need not correct predictive misspecification. Once the posterior concentrates, its predictive limit can become independent of fixed positive w."
+  },
+  "Giovanni_predictive_proposal": {
+    "status": "Discussed, not implemented or benchmarked",
+    "outline": "For each DGP/predictor/n, fit a pilot for residual KDE, hold that KDE fixed, bootstrap training data B=100 times, fit NIL posteriors, and calibrate w using prediction-interval inclusion on a shared response sample. Also consider a cheaper version without training-data bootstrap.",
+    "design_points_to_resolve": [
+      "Use separate calibration responses for tuning and an untouched final test sample; a shared final test set across replicates is acceptable if not used for tuning.",
+      "Holding the KDE fixed omits uncertainty in its fitting step; a full-pipeline bootstrap would repeat that step.",
+      "Bootstrap averaging approximates training-marginal coverage through the empirical distribution; it does not by itself give an exact marginal guarantee.",
+      "No-bootstrap validation can estimate coverage conditional on a fixed training fit and marginal over new X,Y. It does not automatically guarantee coverage conditional on all observed data or at every x.",
+      "Check actual response inclusion, not the predictive distribution's own probability of its nominal interval, which is nominal by construction.",
+      "Prediction-interval calibration is a different goal from credible-interval calibration for the latent full predictor.",
+      "Choose whether to target total two-sided interval coverage or calibrate each one-sided tail; one scalar need not calibrate both tails or every nominal level."
+    ]
+  },
+  "candidate_adaptation_not_implemented": {
+    "posterior": "Keep w fixed, initially at UILC; use the existing noncentred M5 implementation with the original prior.",
+    "predictive_tuning": "Introduce one freely calibrated predictive temperature eta: normalize the entire residual KDE g(u)^eta, then average its shifted density over fixed posterior draws. This is not the same as powering the final posterior mixture or generally changing Gaussian-kernel bandwidths.",
+    "cheap_pilot": "Fit the posterior once, tune eta on an independent calibration sample, evaluate on an untouched final test sample. Validate learning-rule coverage across independent simulated training datasets.",
+    "guarantees": "Finite-sample guarantees require an appropriate construction, such as split conformal prediction, with its exchangeability and marginal-coverage qualifications; calibration on held-out data alone is an empirical procedure."
+  }
+}
