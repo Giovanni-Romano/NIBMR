@@ -16,3 +16,8 @@ stations.db
 .Rapp.history
 
 docs/
+
+# Third-party source archives
+/src/nils_0.2.tar.gz
+/src/RCode_GSPLAM.zip
+/src/Rcode_GSPLAM.zip
